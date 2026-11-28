@@ -5873,6 +5873,28 @@ fill_stat(unsigned mode, unsigned size, unsigned *sb)
 	*(unsigned *)(p + 64) = 4096;		/* st_blksize */
 }
 
+/*
+ * EN: Is this page directory still mapped by another live process?  vfork
+ * shares one between parent and child until the child execs, so the child
+ * must not release it.
+ * 中文：这个页目录是否还被别的活进程映射着？vfork 在子进程 exec 之前父子共用
+ * 一个页目录，所以子进程不能把它释放掉。
+ */
+static int
+pd_shared_with_other(unsigned pdpa, struct process *self)
+{
+	int i;
+
+	for (i = 0; i < NPROC; i++) {
+		struct process *q = &procs[i];
+
+		if (q == self || q->uk_state == P_FREE || q->uk_pd != pdpa)
+			continue;
+		return (1);
+	}
+	return (0);
+}
+
 /* 中文：exec 核心：经 VFS 读取可执行文件到内核窗口，从用户态复制 argv/envp，构建新映像并切换地址空间与上下文；vfork 子进程唤醒父进程 */
 /* EN: exec core: read the executable via VFS into a kernel window, copy argv/envp from user, build a new image and switch address space and context; a vfork child wakes its parent */
 static int
@@ -5881,7 +5903,7 @@ exec_image(const char *path, unsigned uargv, unsigned uenvp, struct sysregs *r)
 	struct file *f;
 	const unsigned char *img;
 	unsigned len;
-	unsigned pd, entry, esp;
+	unsigned pd, entry, esp, oldpd;
 	char *argv[MAXARG], *envp[MAXENV];
 	static char argbuf[1024];
 	int argc = 0, envc = 0;
@@ -5932,11 +5954,35 @@ exec_image(const char *path, unsigned uargv, unsigned uenvp, struct sysregs *r)
 	pd = build_image(img, len, &entry, argv, argc, envp, envc, &esp);
 	/* S17: the old address space is replaced, drop its mmap references */
 	mmap_teardown(cur);
+	/*
+	 * S432: remember the address space being replaced.  It used to be
+	 * overwritten here and never released, so every execve() leaked its
+	 * page directory and all of its page tables back to nobody: measured
+	 * at 12 pages (48 KB) per execve on this kernel, which is why a soak
+	 * of 200 vs 400 identical rounds grew 8455 -> 15655 pages in use.
+	 * S432：记下被替换掉的地址空间。原来这里直接覆盖、从不释放，于是每次
+	 * execve() 都漏掉一整个页目录和它的全部页表：实测每次约 12 页（48KB），
+	 * 200 轮与 400 轮同样负载下"在用页"从 8455 涨到 15655，正是这个比例。
+	 */
+	oldpd = cur->uk_pd;
 	cur->uk_pd = pd;
 	cur->uk_brk_mapped = USER_HEAP_START;
 	printf("execve %s: entry %x esp %x pd %x argc %d\n",
 	    path, entry, esp, pd, argc);
 	hal_address_space_activate(pd);
+	cur_pd = pd;
+	/*
+	 * Only release it once CR3 is on the new space (free_address_space()
+	 * requires that) and only when nobody else still maps it: a vfork
+	 * child shares its parent's directory, and the parent is resumed from
+	 * this very function a few lines below.
+	 * 只有 CR3 已经切到新空间（free_address_space() 要求这一点）、且没有
+	 * 别人还映射着它时才释放：vfork 的子进程与父进程共用同一个页目录，而
+	 * 父进程正是在下面几行被恢复的。
+	 */
+	if (oldpd != 0 && oldpd != pd && oldpd != (unsigned)IdlePTD &&
+	    !cur->uk_pd_pinned && !pd_shared_with_other(oldpd, cur))
+		free_address_space(oldpd);
 	r->eip = entry;
 	r->uesp = esp;
 	r->eax = 0;
