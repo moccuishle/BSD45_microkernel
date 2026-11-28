@@ -1500,10 +1500,21 @@ P1 收口后核对内存，发现"在用页"随轮数线性增长。用同一份
 > §6.2.17）。第 7 条原本预计要上 turnstile，实际**没有引入新锁类型**：
 > 把"发布 lookup 结果 + 取 vnode 引用"合成为 `namecache_enter_unique()`
 > 一个原子动作后，路径级锁就不需要了（详见 §6.2.17）。
+> **进度（2026-11-29，P2 收尾）**：`stat(2)` 也离开 BKL——它走的就是
+> `open(2)` 已经在无锁下跑的那条 `vfs_namei()`，`vfs_namei_bklfree()` 为真时
+> 放锁，copyout 与 `vn_put` 仍在锁内。至此 **VFS / namei / pipe / fd 表 /
+> page cache 的按路径拆除全部完成**，P2 收口。P3（缺页离开 BKL）的快路径已
+> 实现并做过功能验证，但**门禁未过、没有上库**：它脚下的
+> `page_alloc → pmap_enter → malloc` 不是 SMP 安全的，见 §7.3。
+> 仍留在 BKL 内的只剩两条有明确原因的：`/dev`
+> 伪文件读（文件级静态缓冲，持 `devbuf_lock` 跨 `smp_bkl_enter()` 会反转
+> `BKL -> devbuf_lock`，§6.2.12）与 console 写（`crt_row/crt_col` 无锁且
+> `panic()` 也走 `printf()`，需先做 panic 无锁旁路，§6.2.15）。
 > 注意：8 核基线里的 `smpuser` 一直把 `smp_user_dispatch` 打开，所以上面
 > 每一步的 8 核验证**都是在 AP 派发用户线程的前提下**跑出来的。
 > **下一步看 [§7.2.1](#721-下一步可直接动手2026-11-26-交接)**；P1 已收口
-> （`smp_user_dispatch` 默认值改为 1，见 §7.1.1），剩下的主线是 §7.2 的分锁。
+> （`smp_user_dispatch` 默认值改为 1，见 §7.1.1）；P2 已收口；**P3 卡在
+> 分配器的 SMP 互斥上（§7.3），那是下一步真正的主线**。
 
 - **代码起点**：
   - 系统调用入口：`kernel/sys/usermode.c:7492` 附近
@@ -1594,23 +1605,65 @@ BKL。下面按"风险从低到高、每次只动一条路径"排好序，
   `libexec/rdstress.c`（例如加上 lseek/stat 的循环），让并发证据跟着代码走。
 
 
-### 7.3 P3 — #10 第 ③ 步：缺页离开 BKL（**必须等 7.2 完成**）
+### 7.3 P3 — #10 第 ③ 步：缺页离开 BKL（**快路径已写出并验证过功能，但门禁未过，未上库**）
 
-- **代码起点**：`kernel/sys/usermode.c:3563` 的 `user_page_fault()`
-  （`smp_bkl_enter()` → `in_fault=1` → `user_page_fault_locked()` →
-  `in_fault=0` → `smp_bkl_exit()`）。四条路径：`demand_zero` /
-  `user_map_if_absent`、`cow_fault`、`zcomp_refault`、vma 文件映射。
-- **前置**：7.2 完成；S431 已就位的 ①②（`pmap_lock` 递归、COW 原子
-  `page_ref_add()`、`zc_lock`、每 CPU `in_fault`）是必要条件而非充分条件。
-- **已知失败，别重蹈（S430）**：把"单线程进程的堆/栈按需零页"做成不进 BKL
-  的快路径，依据是 `uk_p_nthreads == 1` 时地址空间只有当前线程。
-  `proctest` phase B 先大面积 `smp: STACK OVERFLOW tid 6`，补上
-  "当前 CR3 必须 == `cur->uk_pd`" 的判定后直接 triple fault。
-- **正确方向**：把 CR3 归属判定做成**"错了就放弃、回到 BKL 路径重试"**，
-  而不是断言"单线程就安全"；重试路径要能处理 fork/exec/exit 临时切 CR3
-  的窗口，以及 COW 引用计数与 zcomp 状态。
-- **验收**：7.0 全套 + 并发 fork/exec/exit 与 mmap 混跑；用
+**2026-11-29 的结论：缺页快路径（CR3 归属判定 + 只碰自带锁的结构）本身工作
+正常——定向序列 9/9、单次 200 轮 soak 全绿、16,384 次缺页全部走快路径且 0 次
+回退。但它压不住长时间的 8 核 soak，而在排查过程中还暴露出它足下的一条老路
+不是 SMP 安全的。两件事都还没解决，所以没有上库。**
+
+证据链（按时间顺序，含一次错误结论的更正）：
+
+| 实验 | 结果 |
+|---|---|
+| 快路径 + 队列握手，定向序（cowtest/mmaptest/badptr/pthread/pthpre/aiotest ×2） | 9/9 PASS，`[user exit 0]`，39 s |
+| 同一内核，200 轮 soak | 200/200，0 TRAP / 0 fault，缺页 `pf: 16384 without BKL, 0 with BKL` |
+| 同一内核，400 轮 soak ×2 | 第 4 轮 / 第 160 轮停住（`cpu1 nrun 1 head 1`，cpu1 在睡） |
+| 关掉快路径、保留"已修好即成功"的缺页语义改动，100 轮 | **仍然卡**（12/100）——说明停顿不是快路径造成的 |
+| **把"已修好即成功"也退回原判，仅留 stat + 纯重构**，200 轮 | **200/200 全绿，rc=0，0 TRAP / 0 fault / 0 triple fault** |
+
+更正：上表第 4 行当时的结论是"卡点在更底层的互斥缺失"，**这个结论是错的**。
+真正的停顿来源是那次顺带改的缺页语义——`cow_fault()`/`zcomp_refault()` 在
+"PTE 已经 present" 时返回"已处理"，而本端口**从不给别的核冲刷 TLB**
+（`ipi_tlb` 恒为 0，见 `smp_print`），带过期只读表项重试就会无限缺页。退回去
+之后同样的代码 200 轮全绿。教训写在这里：这类"看起来更正确"的语义改动，
+必须一次只改一处并以 soak 为准，不能和快路径一起上。
+
+**仍然存在的硬障碍（P3 真正的前置）**：`page_alloc()` → `map_page()` →
+`pmap_enter()` → `malloc()`。`malloc()`（`kernel/sys/kern_malloc.c`）把
+`splimp()` 当锁用，在 SMP 上那只是"本 CPU 关中断"，两个核照样同时改
+`bucket[]` / `kmemstats`——BKL 一直在替它做互斥。P3 让 8 个核同时从缺页路径
+分配页，就绕开了这层隐式互斥。这也与 S430 的两次失败吻合（先
+`STACK OVERFLOW`、再 triple fault，都是堆被踩坏之后的下游症状）。
+
+**要落地 P3，先做下面之一（按推荐顺序）：**
+
+1. **让缺页路径不经过 malloc**：给页分配一条不建 pv 项的通道。`map_page()`
+   的 SCRATCH 窗口是每 CPU 固定的，本来就不需要 pv 记账；把
+   `pmap_enter(kernel_pmap, …)` 的 pv 插入按"scratch 窗口"短路掉，
+   `page_alloc()` 就完全不进 malloc 了。改动小、风险低，**推荐先做这个**。
+2. **给 `malloc/free` 加真正的 SMP 互斥**：bucket 操作放进一把自旋锁；
+   `M_WAITOK` 的等待路径（`tsleep`/`kmem_malloc`）必须先放锁——也就是需要
+   一把"可睡眠锁"，这是本项目一直没引入的锁类型（§5 turnstile 的前置条件）。
+
+做完上面任一条，再按下面的顺序重试 P3（这版实现已证明可用，代码在讨论记录
+里，重建时按此写即可）：
+
+- **代码起点**：`user_page_fault()`（`smp_bkl_enter()` → `in_fault=1` →
+  `user_page_fault_locked()` → `in_fault=0` → `smp_bkl_exit()`）。
+- **快路径判据**（顺序不能换）：① `hal_address_space_current() ==
+  cur->uk_pd`，不成立就退回；② not-present 时先 `zcomp_refault()`，再
+  `demand_zero_addr()` 判范围（vma 支撑的页要遍历 vma 链、没有自己的锁，
+  必须退回）；③ present+write 时 `cow_fault()`。
+- **别重蹈 S430**：把"单线程就安全"当事实会炸；CR3 归属判定必须做成
+  **"错了就放弃、回到 BKL 路径重试"**，不是断言。
+- **验收**：7.0 全套 + 200/400 轮 soak + 并发 fork/exec/exit 与 mmap 混跑；
   `--qemu-extra=-d --qemu-extra=int,cpu_reset` 抓 triple fault。
+
+**已完成且可用的部分（已随 P2 一起上库）**：`demand_page()` 的地址判定抽成
+`demand_zero_addr()`；COW 与压缩页重填各自抽成 `cow_fault()` /
+`zcomp_refault()` 单函数——**行为与原实现逐字一致**（"已 present" 仍返回
+未处理），只是为 P3 留出接缝。
 
 ### 7.4 P4 — §6.3 调度 / 作业控制功能缺口
 

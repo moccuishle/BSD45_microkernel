@@ -2038,8 +2038,28 @@ zcomp_refault(unsigned va)
 	 */
 	pmap_lock_enter();
 	pti = user_pte_ptr(cur->uk_pd, va & ~(PAGE_SIZE - 1), &pt);
-	if (pt == 0 || (pt[pti] & PG_V) != 0 ||
-	    (pt[pti] & PG_ZCOMP) == 0) {
+	if (pt == 0) {
+		pmap_lock_exit();
+		return (0);
+	}
+	if ((pt[pti] & PG_V) != 0) {
+		/*
+		 * Already present and not COW: either another thread of this
+		 * process fixed it, or this is a protection fault (write to a
+		 * read-only page).  Keep the original verdict - "not handled" -
+		 * because claiming success here would retry the instruction,
+		 * and this port never shoots down TLB entries of other CPUs
+		 * (ipi_tlb stays 0), so a stale read-only entry would fault
+		 * again forever.
+		 * 已 present 且不是 COW：要么别的线程修好了，要么这是保护性错误
+		 * （写只读页）。维持原判"未处理"：报成功会重试指令，而本端口从不
+		 * 给别的核冲刷 TLB（ipi_tlb 恒为 0），过期的只读表项会让它一直
+		 * 缺页下去。
+		 */
+		pmap_lock_exit();
+		return (0);
+	}
+	if ((pt[pti] & PG_ZCOMP) == 0) {
 		pmap_lock_exit();
 		return (0);
 	}
@@ -3737,6 +3757,29 @@ copy_address_space_cow(unsigned srcpd)
  * 按需零页：访问当前 brk 以下但尚未映射的地址时，分配并映射一个零页；
  * 堆范围之外的访问仍是非法访问，最终投递 SIGSEGV。
  */
+/*
+ * Is this an address demand_page() may zero-fill?  Split out so callers can
+ * ask the question before touching anything.
+ * 这个地址是否属于 demand_page() 可以零填的范围？单独抽出来，方便调用方在动手
+ * 之前先判断。
+ */
+static int
+demand_zero_addr(unsigned va)
+{
+	unsigned page = va & ~(PAGE_SIZE - 1);
+
+	if (cur == 0)
+		return (0);
+	if (page >= USER_HEAP_START && page < cur->uk_brk_mapped)
+		return (1);		/* heap */
+	if (page >= USER_STACK_TOP - USER_STACK_SIZE && page < USER_STACK_TOP)
+		return (1);		/* main 2 MB stack (S411) */
+	if (page >= UTHREAD_STACK_BASE &&
+	    page < UTHREAD_STACK_BASE + UTHREAD_STACKS * UTHREAD_STACK_SIZE)
+		return (1);		/* per-thread 2 MB stack (S411) */
+	return (0);
+}
+
 /* 中文：按需零页缺页处理：堆或栈范围内的未映射访问分配一个零页映射并激活地址空间，范围外返回 0 */
 /* EN: Handle demand-zero faults: map a fresh zeroed page for unmapped heap/stack accesses and activate the address space, returning 0 outside those ranges */
 static int
@@ -3745,17 +3788,7 @@ demand_page(unsigned va)
 	unsigned page = va & ~(PAGE_SIZE - 1);
 	unsigned pa;
 
-	if (cur == 0)
-		return (0);
-	if (page >= USER_HEAP_START && page < cur->uk_brk_mapped)
-		;			/* heap */
-	else if (page >= USER_STACK_TOP - USER_STACK_SIZE &&
-	    page < USER_STACK_TOP)
-		;			/* main 2 MB stack (S411) */
-	else if (page >= UTHREAD_STACK_BASE &&
-	    page < UTHREAD_STACK_BASE + UTHREAD_STACKS * UTHREAD_STACK_SIZE)
-		;			/* per-thread 2 MB stack (S411) */
-	else
+	if (!demand_zero_addr(va))
 		return (0);
 	pa = page_alloc();
 	zero_page(pa);
@@ -3770,67 +3803,47 @@ demand_page(unsigned va)
 /*
  * Write fault on a COW page: if we are the last user just make it
  * writable, otherwise allocate and copy.  Returns 1 when handled.
+ *
+ * S431: read the COW PTE, take ownership and install the result as one pmap
+ * critical section.  Two threads of the same process faulting on one shared
+ * page used to be serialized by the BKL; the pmap lock keeps that ordering.
+ * The loser sees a PTE that is already private, and reports "not handled" -
+ * unchanged from before, because this port never shoots down another CPU's
+ * TLB entry and claiming success could retry a stale read-only mapping
+ * forever.
+ * 把"读 COW PTE、取得所有权、写回结果"合成一段 pmap 临界区。后到者看到 PTE
+ * 已经私有，仍按"未处理"返回——本端口不给别的核冲刷 TLB，报成功可能让过期的
+ * 只读映射无限重试。
  */
-/* 中文：用户态缺页入口：非 present 页交给压缩重填/按需零页/mmap 缺页处理，COW 写故障则独占或复制页，返回是否处理成功 */
-/* EN: User page-fault entry: route not-present faults to zcomp/demand-zero/mmap handlers and handle COW write faults by taking ownership or copying, returning whether handled */
-static int user_page_fault_locked(unsigned, unsigned);
-
-int
-user_page_fault(unsigned va, unsigned err)
-{
-	int r;
-
-	/*
-	 * S410: mark the fault path so page_alloc() does not try to reclaim
-	 * (compress) pages out from under the handler.  See in_fault.
-	 * S410：标记缺页路径，避免 page_alloc() 在处理过程中压缩页面（见 in_fault）。
-	 */
-	/*
-	 * S413: a page fault edits page tables, the zcomp cache and the COW
-	 * tables - all still single-writer structures.  Take the BKL like a
-	 * syscall; nesting is counted, so a fault inside a syscall (ucopyin)
-	 * is free.
-	 * S413：缺页要改页表、zcomp 缓存和 COW 表，这些都还是单写者结构，
-	 * 所以和系统调用一样进 BKL；嵌套会计数，系统调用内部缺页不额外加锁。
-	 */
-	smp_bkl_enter();
-	in_fault = 1;
-	r = user_page_fault_locked(va, err);
-	in_fault = 0;
-	smp_bkl_exit();
-	return (r);
-}
-
 static int
-user_page_fault_locked(unsigned va, unsigned err)
+cow_fault(unsigned va)
 {
 	unsigned *pt;
 	unsigned pti, pa, npa;
 	char *s, *d;
 
-	if (cur == 0)
-		return (0);
-	if ((err & 4) == 0)		/* not a user access */
-		return (0);
-	if ((err & 1) == 0)		/* not present: compressed/heap/stack/mmap */
-		return (zcomp_refault(va) || demand_page(va) ||
-		    mmap_fault(va & ~(PAGE_SIZE - 1)));
-	if ((err & 7) != 7)		/* present + write + user */
-		return (0);
-	/*
-	 * S431: read the COW PTE, take ownership and install the result as
-	 * one pmap critical section.  Two threads of the same process faulting
-	 * on one shared page used to be serialized by the BKL; with the pmap
-	 * lock the loser now sees a PTE that is already writable and private
-	 * and simply returns, instead of copying the page a second time and
-	 * overwriting the winner's mapping.
-	 * 把"读 COW PTE、取得所有权、写回结果"合成一段 pmap 临界区。同一进程的两个
-	 * 线程对同一个共享页缺页原本靠 BKL 串行；现在后到者会看到 PTE 已经私有且
-	 * 可写，直接返回，不会再复制一次并覆盖先到者的映射。
-	 */
 	pmap_lock_enter();
 	pti = user_pte_ptr(cur->uk_pd, va & ~(PAGE_SIZE - 1), &pt);
-	if (pt == 0 || (pt[pti] & PG_V) == 0 || (pt[pti] & PG_COW) == 0) {
+	if (pt == 0) {
+		pmap_lock_exit();
+		return (0);
+	}
+	if ((pt[pti] & PG_V) != 0 && (pt[pti] & PG_COW) == 0) {
+		/*
+		 * Present and not COW: either another thread of this process
+		 * already fixed it, or this is a write to a read-only page.
+		 * Keep the original verdict ("not handled"); claiming success
+		 * would retry the instruction, and this port never shoots down
+		 * another CPU's TLB entry (ipi_tlb stays 0), so a stale
+		 * read-only entry would fault forever.
+		 * 已 present 且不是 COW：要么别的线程已修好，要么这是写只读页。
+		 * 维持原判"未处理"：报成功会重试指令，而本端口不给别的核冲刷 TLB
+		 * （ipi_tlb 恒为 0），过期的只读表项会让它一直缺页。
+		 */
+		pmap_lock_exit();
+		return (0);
+	}
+	if ((pt[pti] & PG_V) == 0) {
 		pmap_lock_exit();
 		return (0);
 	}
@@ -3851,6 +3864,56 @@ user_page_fault_locked(unsigned va, unsigned err)
 	pmap_lock_exit();
 	hal_address_space_activate(cur->uk_pd);
 	return (1);
+}
+
+/* 中文：用户态缺页入口：非 present 页交给压缩重填/按需零页/mmap 缺页处理，COW 写故障则独占或复制页，返回是否处理成功 */
+/* EN: User page-fault entry: route not-present faults to zcomp/demand-zero/mmap handlers and handle COW write faults by taking ownership or copying, returning whether handled */
+static int user_page_fault_locked(unsigned, unsigned);
+
+int
+user_page_fault(unsigned va, unsigned err)
+{
+	int r;
+
+	/*
+	 * S410: mark the fault path so page_alloc() does not try to reclaim
+	 * (compress) pages out from under the handler.  See in_fault.
+	 * S410：标记缺页路径，避免 page_alloc() 在处理过程中压缩页面（见 in_fault）。
+	 */
+	/*
+	 * S413: a page fault edits page tables, the zcomp cache and the COW
+	 * tables - all still single-writer structures, and page_alloc() reaches
+	 * malloc() through pmap_enter() (which only masks interrupts, never
+	 * takes an SMP lock).  Take the BKL like a syscall; nesting is counted,
+	 * so a fault inside a syscall (ucopyin) is free.  P3 (faults off the
+	 * BKL) has to wait until that allocator path is SMP-safe - see §7.3.
+	 * S413：缺页要改页表、zcomp 缓存和 COW 表，且 page_alloc() 经 pmap_enter()
+	 * 会走到 malloc()（后者只关中断、没有 SMP 锁）。所以和系统调用一样进
+	 * BKL；嵌套会计数，系统调用内部缺页不额外加锁。P3（缺页离开 BKL）必须
+	 * 等那条分配路径 SMP 安全之后再做，见 §7.3。
+	 */
+	smp_bkl_enter();
+	in_fault = 1;
+	r = user_page_fault_locked(va, err);
+	in_fault = 0;
+	smp_bkl_exit();
+	return (r);
+}
+
+static int
+user_page_fault_locked(unsigned va, unsigned err)
+{
+
+	if (cur == 0)
+		return (0);
+	if ((err & 4) == 0)		/* not a user access */
+		return (0);
+	if ((err & 1) == 0)		/* not present: compressed/heap/stack/mmap */
+		return (zcomp_refault(va) || demand_page(va) ||
+		    mmap_fault(va & ~(PAGE_SIZE - 1)));
+	if ((err & 7) != 7)		/* present + write + user */
+		return (0);
+	return (cow_fault(va));
 }
 
 /* 中文：打印 COW 统计信息：共享页数、缺页次数与私有复制次数 */
@@ -7272,17 +7335,37 @@ bsd45_syscall(struct sysregs *r)
 		char path[128];
 		struct vnode *vp = 0;
 		unsigned mode = 0, size = 0;
+		int nobkl;
 
 		if (path_arg(r->ebx, path, sizeof(path)) < 0 ||
 		    !user_ok(r->ecx, STAT_SIZE)) {
 			r->eax = (unsigned)-EFAULT;
 			break;
 		}
+		/*
+		 * §7.2 last path: this is the same vfs_namei() that open(2)
+		 * already runs without the BKL - it only touches the name
+		 * cache, the vnode pool and the per-fs node table, each of
+		 * which has its own lock, and it takes a reference on every
+		 * directory it walks through.  The copyout and vn_put stay
+		 * under the BKL, exactly like fstat's.
+		 * §7.2 最后一条：这里走的就是 open(2) 已经在无 BKL 下跑的那条
+		 * vfs_namei()——它只碰名字缓存、vnode 池和每文件系统的节点表，
+		 * 三者各有自己的锁，且每级目录都持引用。copyout 与 vn_put 和
+		 * fstat 一样留在 BKL 内。
+		 */
+		nobkl = vfs_namei_bklfree();
+		if (nobkl)
+			smp_bkl_drop();
 		if (vfs_namei(path, &vp) < 0) {
+			if (nobkl)
+				smp_bkl_enter();
 			r->eax = (unsigned)-ENOENT;
 			break;
 		}
 		vp->ops->getattr(vp, &mode, &size);
+		if (nobkl)
+			smp_bkl_enter();
 		fill_stat(mode, size, (unsigned *)r->ecx);
 		vn_put(vp);
 		r->eax = 0;
